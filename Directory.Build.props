@@ -1,6 +1,15 @@
 <Project>
   <Import Project="eng\Common.props" />
 
+  <ItemGroup>
+    <AssemblyMetadata Include="Build">
+      <Value>Custom</Value>
+    </AssemblyMetadata>
+    <AssemblyMetadata Include="BuildDate" >
+      <Value>$([System.DateTime]::Now.ToUniversalTime().ToString("o"))</Value>
+    </AssemblyMetadata>
+  </ItemGroup>
+
   <PropertyGroup>
     <!-- $(RepoRoot) is normally set globally and Arcade overrides it to ensure a trailing slash. -->
     <RepoRoot Condition=" '$(RepoRoot)' == '' OR !HasTrailingSlash('$(RepoRoot)') ">$(MSBuildThisFileDirectory)</RepoRoot>
