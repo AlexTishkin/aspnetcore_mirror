@@ -1,0 +1,340 @@
+variables:
+  GIT_SUBMODULE_STRATEGY: recursive
+  DOTNET_RUNTIME_VERSION: "8.0.24"
+  DOTNET_RUNTIME_GITLAB_PROJECT_ID: 517
+
+stages:
+  - test
+  - build
+  - publish
+
+.default_rules:
+  rules:
+    - if: $CI_COMMIT_BRANCH =~ /(master|develop|release|hotfix)\/?(\w|\W)*/
+    - if: $CI_PIPELINE_SOURCE == "web"
+
+build-and-publish-nuget-packages:
+  stage: build
+  image: nexus.indeed-id.hq/dotnet-buildtools/prereqs:ubuntu-22.04-amd64
+  rules:
+    - !reference [.default_rules, rules]
+  tags:
+    - linux
+  script:
+    - ./restore.sh --no-build-java --no-build-nodejs --no-build-repo-tasks
+    - source ./activate.sh
+    - ./eng/build.sh --no-build-java --no-build-nodejs -all -arch x64 -pack -Configuration Release -NoBuildJava /p:OfficialBuild=true -projects "../src/Security/Authentication/JwtBearer/src/Microsoft.AspNetCore.Authentication.JwtBearer.csproj"
+    - ./eng/build.sh --no-build-java --no-build-nodejs -all -arch x64 -pack -Configuration Release -NoBuildJava /p:OfficialBuild=true -projects "../src/Security/Authentication/Negotiate/src/Microsoft.AspNetCore.Authentication.Negotiate.csproj"
+    - ./eng/build.sh --no-build-java --no-build-nodejs -all -arch x64 -pack -Configuration Release -NoBuildJava /p:OfficialBuild=true -projects "../src/Identity/EntityFrameworkCore/src/Microsoft.AspNetCore.Identity.EntityFrameworkCore.csproj"
+    # Publish packages
+    - ./.dotnet/dotnet nuget push artifacts/packages/Release/Shipping/Microsoft.AspNetCore.Authentication.JwtBearer*.nupkg -s $NuGetFeed -k $NuGetApiKey --no-symbols --force-english-output --skip-duplicate
+    - ./.dotnet/dotnet nuget push artifacts/packages/Release/Shipping/Microsoft.AspNetCore.Authentication.Negotiate*.nupkg -s $NuGetFeed -k $NuGetApiKey --no-symbols --force-english-output --skip-duplicate
+    - ./.dotnet/dotnet nuget push artifacts/packages/Release/Shipping/Microsoft.AspNetCore.Identity.EntityFrameworkCore*.nupkg -s $NuGetFeed -k $NuGetApiKey --no-symbols --force-english-output --skip-duplicate
+  artifacts:
+    paths:
+      - artifacts/packages/Release/Shipping/Microsoft.AspNetCore.Authentication.JwtBearer*.nupkg
+      - artifacts/packages/Release/Shipping/Microsoft.AspNetCore.Authentication.Negotiate*.nupkg
+      - artifacts/packages/Release/Shipping/Microsoft.AspNetCore.Identity.EntityFrameworkCore*.nupkg
+    expire_in: 30 min
+    when: always
+  dependencies: []
+
+build-runtime-windows:
+  stage: build
+  rules:
+    - !reference [.default_rules, rules]
+  tags:
+    - windows
+  before_script:
+    - |
+      $apiJobsUrl = "$env:CI_API_V4_URL/projects/$DOTNET_RUNTIME_GITLAB_PROJECT_ID/jobs"
+      $buildWinX64JobName = "build-runtime-win-x64"
+      $buildWinX86JobName = "build-runtime-win-x86"
+      $buildWinArm64JobName = "build-runtime-win-arm64"
+      $headers = @{ "PRIVATE-TOKEN" = $env:API_TOKEN }
+      $dependenciesPath = "artifacts\dependencies\dotnet\runtime\$DOTNET_RUNTIME_VERSION"
+      $jobsUrl = "${apiJobsUrl}?scope=success&per_page=100"
+
+      New-Item -ItemType Directory -Force -Path $dependenciesPath | Out-Null
+
+      Write-Host "Fetching jobs from: $jobsUrl"
+      $jobs = Invoke-RestMethod -Uri $jobsUrl -Headers $headers -Method Get
+
+      $buildWinX64Job = $jobs | Where-Object { $_.name -eq $buildWinX64JobName } | Select-Object -First 1
+      $buildWinX86Job = $jobs | Where-Object { $_.name -eq $buildWinX86JobName } | Select-Object -First 1
+      $buildWinArm64Job = $jobs | Where-Object { $_.name -eq $buildWinArm64JobName } | Select-Object -First 1
+
+      Write-Host "Found job ids: $($buildWinX64Job.id), $($buildWinX86Job.id), $($buildWinArm64Job.id)" -ForegroundColor Green
+
+      $jobs = @(
+        @{ Id = $buildWinX64Job.id; Name = "x64" },
+        @{ Id = $buildWinX86Job.id; Name = "x86" },
+        @{ Id = $buildWinArm64Job.id; Name = "arm64" }
+      )
+
+      foreach ($job in $jobs) {
+        $jobId = $job.Id
+        $archName = $job.Name
+
+        Write-Host "Downloading artifacts from job: $jobId ($archName)" -ForegroundColor Cyan
+
+        $downloadUrl = "$apiJobsUrl/$jobId/artifacts"
+        $outputZip = "$dependenciesPath\dotnet-runtime-$archName-artifacts.zip"
+
+        try {
+          Invoke-WebRequest -Uri $downloadUrl -Headers $headers -OutFile $outputZip -UseBasicParsing -ErrorAction Stop
+          Write-Host "Successfully downloaded: $outputZip" -ForegroundColor Green
+
+          Write-Host "Extracting: $outputZip" -ForegroundColor Cyan
+          Expand-Archive -Path $outputZip -DestinationPath $dependenciesPath -Force
+
+          Copy-Item -Path "$dependenciesPath\artifacts\packages\Release\Shipping\*" -Destination $dependenciesPath -Recurse -Force
+          Remove-Item -Path $dependenciesPath\artifacts -Recurse -Force
+          Remove-Item -Path $outputZip -Force
+
+          Write-Host "Validating required files after extraction"
+          $expectedFiles = @(
+            "$dependenciesPath\dotnet-host-$DOTNET_RUNTIME_VERSION-win-$archName.msi",
+            "$dependenciesPath\dotnet-hostfxr-$DOTNET_RUNTIME_VERSION-win-$archName.msi",
+            "$dependenciesPath\dotnet-runtime-$DOTNET_RUNTIME_VERSION-win-$archName.msi",
+            "$dependenciesPath\dotnet-runtime-$DOTNET_RUNTIME_VERSION-win-$archName.exe",
+            "$dependenciesPath\dotnet-runtime-$DOTNET_RUNTIME_VERSION-win-$archName.zip"
+          )
+          foreach ($filePattern in $expectedFiles) {
+            if (-not (Get-ChildItem -Path $filePattern -ErrorAction SilentlyContinue)) {
+              Write-Host "Required file '$filePattern' not found after extraction!" -ForegroundColor Red
+              exit 1
+            }
+          }
+        }
+        catch {
+          Write-Host "Failed to download artifacts from job: $jobId" -ForegroundColor Red
+          Write-Host "Error: $($_.Exception.Message)" -ForegroundColor Red
+          exit 1
+        }
+      }
+
+      Write-Host "All artifacts downloaded and extracted successfully" -ForegroundColor Green
+  script:
+    - .\restore.cmd -nobl -NoBuildJava -NoBuildNodeJS
+    - . .\activate.ps1
+    # Build x64
+    - .\src\Framework\build.cmd -nativeToolsOnMachine -arch x64 -pack -all -noBuildRepoTasks -noBuildJava -NoBuildNodeJS -c Release /p:OfficialBuild=true
+    # Build x86
+    - .\src\Framework\build.cmd -nativeToolsOnMachine -arch x86 -pack -all -noBuildRepoTasks -noBuildJava -NoBuildNodeJS -c Release /p:OfficialBuild=true
+    # Build arm64
+    - .\src\Framework\build.cmd -nativeToolsOnMachine -arch arm64 -pack -all -noBuildRepoTasks -noBuildJava -NoBuildNodeJS -c Release /p:OfficialBuild=true
+    # Build installers
+    - .\src\Installers\Windows\build.ps1 -ci:$false -Configuration Release /p:OfficialBuild=true
+
+  artifacts:
+    paths:
+      - artifacts/installers/Release/dotnet-hosting-$DOTNET_RUNTIME_VERSION-win.exe
+    expire_in: 30 min
+    when: always
+  dependencies: []
+
+publish-runtime-windows:
+  stage: publish
+  rules:
+    - !reference [.default_rules, rules]
+  tags:
+    - windows
+  variables:
+    GIT_STRATEGY: none
+  script:
+    - |
+      # Publish dotnet hosting bundle installer to Nexus
+      $installerFileName = "dotnet-hosting-$DOTNET_RUNTIME_VERSION-win.exe"
+      $artifactPath = "artifacts/installers/Release/$installerFileName"
+      $baseUploadUri = "$env:NEXUS_ARTIFACTS_REPO/dotnet-runtime/$DOTNET_RUNTIME_VERSION/windows"
+      $nexusPwd = ConvertTo-SecureString $env:NEXUS_REGISTRY_PASS -AsPlainText -Force
+      $nexusCredentials = New-Object System.Management.Automation.PSCredential ($env:NEXUS_REGISTRY_USER, $nexusPwd)
+      $uploadUrl = New-Object System.Uri("$baseUploadUri/$installerFileName")
+      Write-Host "Pushing $artifactPath to Nexus"
+      try {
+          $response = Invoke-WebRequest -Uri $uploadUrl -Method Put -Credential $nexusCredentials -InFile $artifactPath
+          if ($response.StatusCode -eq 200 -or $response.StatusCode -eq 201) {
+              Write-Host "Uploaded successfully" -ForegroundColor Green
+          } else {
+              Write-Host "Uploading failed, status: $($response.StatusCode)" -ForegroundColor Yellow
+              exit 1
+          }
+      }
+      catch {
+          Write-Host "Uploading failed: $($_.Exception.Message)" -ForegroundColor Red
+          exit 1
+      }
+  dependencies:
+    - build-runtime-windows
+
+build-runtime-linux:
+  stage: build
+  image: nexus.indeed-id.hq/dotnet-buildtools/prereqs:ubuntu-22.04-amd64
+  rules:
+    - !reference [.default_rules, rules]
+  tags:
+    - linux
+  before_script:
+    - |
+      echo "Installing rpm and fpm packaging tools"
+      apt update
+      apt -y install rpm ruby
+      apt clean
+      gem install fpm
+    - |
+      buildLinuxJobName="build-runtime-linux-x64"
+      echo "Downloading the build artifacts from the latest successful $buildLinuxJobName job in dotnet/runtime"
+      apiJobsUrl=${CI_API_V4_URL}/projects/${DOTNET_RUNTIME_GITLAB_PROJECT_ID}/jobs
+      headers="PRIVATE-TOKEN: ${API_TOKEN}"
+      jobsUrl="${apiJobsUrl}?scope=success&per_page=100"
+      dependenciesPath="artifacts/dependencies/dotnet/Runtime/$DOTNET_RUNTIME_VERSION"
+
+      mkdir -p "${dependenciesPath}"
+
+      echo "Fetching jobs from: ${jobsUrl}"
+      jobs=$(curl -s --header "${headers}" "${jobsUrl}")
+
+      jobId=$(echo "${jobs}" | jq -r ".[] | select(.name == \"${buildLinuxJobName}\") | .id" | head -1)
+
+      if [ -z "${jobId}" ] || [ "${jobId}" == "null" ]; then
+          echo "Failed to find job: ${buildLinuxJobName}" >&2
+          exit 1
+      fi
+
+      echo "Downloading artifacts from job: ${jobId}"
+
+      downloadUrl="${apiJobsUrl}/${jobId}/artifacts"
+      outputZip="${dependenciesPath}/dotnet-runtime-artifacts.zip"
+
+      # Download artifacts
+      if ! curl -L --fail --header "${headers}" -o "${outputZip}" "${downloadUrl}"; then
+          echo "Failed to download artifacts from job: ${jobId}" >&2
+          exit 1
+      fi
+
+      echo "Successfully downloaded: ${outputZip}"
+
+      echo "Extracting: ${outputZip}"
+      if ! unzip -q "${outputZip}" -d "${dependenciesPath}"; then
+          echo "Failed to extract: ${outputZip}" >&2
+          exit 1
+      fi
+
+      echo "Copying shipping packages..."
+      cp -f "${dependenciesPath}"/artifacts/packages/Release/Shipping/* "${dependenciesPath}/" 2>/dev/null || true
+
+      echo "Validating required files after extraction"
+      requiredFile="$dependenciesPath/dotnet-runtime-$DOTNET_RUNTIME_VERSION-linux-x64.tar.gz"
+
+      if ! compgen -G "$requiredFile" > /dev/null; then
+        echo -e "\033[0;31mRequired file '$filePattern' not found after extraction!\033[0m"
+        exit 1
+      fi
+
+      # Cleanup
+      rm -rf "${dependenciesPath}/artifacts"
+      rm -f "${outputZip}"
+  script:
+    - ./restore.sh --no-build-java --no-build-nodejs
+    - source ./activate.sh
+    - ./src/Framework/build.sh --ci --arch x64 --pack --all --no-build-repo-tasks --no-build-java --no-build-nodejs /p:OnlyPackPlatformSpecificPackages=true /p:OfficialBuild=true
+    - ./eng/build.sh --ci --arch x64 --build-installers --no-build-deps --no-build-nodejs /p:OfficialBuild=true /p:OnlyPackPlatformSpecificPackages=true /p:BuildRuntimeArchive=false /p:LinuxInstallerType=rpm /p:AssetManifestFileName=aspnetcore-Linux_x64.xml /p:SkipTestBuild=true /p:PostBuildSign=true /bl:artifacts/logs/Release/Build.installers.binlog
+  artifacts:
+    paths:
+      - artifacts/installers/Release/aspnetcore-runtime-$DOTNET_RUNTIME_VERSION-linux-x64.tar.gz
+      - artifacts/installers/Release/aspnetcore-runtime-$DOTNET_RUNTIME_VERSION-x64.rpm
+    expire_in: 30 min
+    when: always
+  dependencies: []
+
+publish-runtime-linux:
+  stage: publish
+  rules:
+    - !reference [.default_rules, rules]
+  tags:
+    - linux
+  variables:
+    GIT_STRATEGY: none
+  before_script:
+    - apt update
+    - apt -y install curl
+  script:
+    - |
+      installerFileName="aspnetcore-runtime-$DOTNET_RUNTIME_VERSION-x64.rpm"
+      artifactPath="artifacts/installers/Release/$installerFileName"
+      baseUploadUri="$NEXUS_ARTIFACTS_REPO/dotnet-runtime/$DOTNET_RUNTIME_VERSION/linux"
+      uploadUrl="$baseUploadUri/$installerFileName"
+
+      echo "Pushing $artifactPath to Nexus"
+
+      if [ ! -f "$artifactPath" ]; then
+        echo "Error: File $artifactPath not found!" >&2
+      exit 1
+      fi
+
+      response=$(curl -s -w "%{http_code}" -o /dev/null \
+      -u "$NEXUS_REGISTRY_USER:$NEXUS_REGISTRY_PASS" \
+      --upload-file "$artifactPath" \
+      "$uploadUrl")
+
+      if [ "$response" -eq 200 ] || [ "$response" -eq 201 ]; then
+        echo "Uploaded successfully"
+      exit 0
+      else
+        echo "Uploading failed, status: $response" >&2
+      exit 1
+      fi
+  dependencies:
+    - build-runtime-linux
+
+test-libraries:
+  stage: test
+  image: nexus.indeed-id.hq/dotnet-buildtools/prereqs:ubuntu-22.04-amd64
+  rules:
+    - !reference [.default_rules, rules]
+  tags:
+    - linux
+  script:
+    - ./restore.sh --no-build-java --no-build-nodejs
+    - source ./activate.sh
+    - dotnet tool install -g dotnet-reportgenerator-globaltool
+    - dotnet tool install -g coverlet.console
+    - export PATH="$PATH:/root/.dotnet/tools"
+    - dotnet build src/Security/Authentication/test/Microsoft.AspNetCore.Authentication.Test.csproj --configuration Debug
+    - dotnet build src/Security/Authentication/Negotiate/test/Negotiate.Test/Microsoft.AspNetCore.Authentication.Negotiate.Test.csproj --configuration Debug
+    - dotnet build src/Security/Authentication/Negotiate/test/Negotiate.FunctionalTest/Microsoft.AspNetCore.Authentication.Negotiate.FunctionalTest.csproj --configuration Debug
+    - dotnet build src/DataProtection/DataProtection/test/Microsoft.AspNetCore.DataProtection.Tests/Microsoft.AspNetCore.DataProtection.Tests.csproj --configuration Debug
+    - dotnet build src/DataProtection/EntityFrameworkCore/test/Microsoft.AspNetCore.DataProtection.EntityFrameworkCore.Test.csproj --configuration Debug
+    - dotnet build src/Identity/EntityFrameworkCore/test/EF.Test/Microsoft.AspNetCore.Identity.EntityFrameworkCore.Test.csproj --configuration Debug
+    - dotnet build src/Identity/EntityFrameworkCore/test/EF.InMemory.Test/Microsoft.AspNetCore.Identity.EntityFrameworkCore.InMemory.Test.csproj --configuration Debug
+    - |
+      AUTH_DLL=$(find artifacts/bin -name "Microsoft.AspNetCore.Authentication.Test.dll" | head -1)
+      coverlet "$AUTH_DLL" --target "dotnet" --targetargs "test src/Security/Authentication/test/Microsoft.AspNetCore.Authentication.Test.csproj --no-build" --format cobertura --output "./coverage/auth-test.cobertura.xml"
+    - |
+      NEG_DLL=$(find artifacts/bin -name "Microsoft.AspNetCore.Authentication.Negotiate.Test.dll" | head -1)
+      coverlet "$NEG_DLL" --target "dotnet" --targetargs "test src/Security/Authentication/Negotiate/test/Negotiate.Test/Microsoft.AspNetCore.Authentication.Negotiate.Test.csproj --no-build" --format cobertura --output "./coverage/negotiate-test.cobertura.xml"
+    - |
+      NEG_FUNC_DLL=$(find artifacts/bin -name "Microsoft.AspNetCore.Authentication.Negotiate.FunctionalTest.dll" | head -1)
+      coverlet "$NEG_FUNC_DLL" --target "dotnet" --targetargs "test src/Security/Authentication/Negotiate/test/Negotiate.FunctionalTest/Microsoft.AspNetCore.Authentication.Negotiate.FunctionalTest.csproj --no-build" --format cobertura --output "./coverage/negotiate-functional.cobertura.xml"
+    - |
+      DP_DLL=$(find artifacts/bin -name "Microsoft.AspNetCore.DataProtection.Tests.dll" | head -1)
+      coverlet "$DP_DLL" --target "dotnet" --targetargs "test src/DataProtection/DataProtection/test/Microsoft.AspNetCore.DataProtection.Tests/Microsoft.AspNetCore.DataProtection.Tests.csproj --no-build" --format cobertura --output "./coverage/dataprotection.cobertura.xml"
+    - |
+      DPEF_DLL=$(find artifacts/bin -name "Microsoft.AspNetCore.DataProtection.EntityFrameworkCore.Test.dll" | head -1)
+      coverlet "$DPEF_DLL" --target "dotnet" --targetargs "test src/DataProtection/EntityFrameworkCore/test/Microsoft.AspNetCore.DataProtection.EntityFrameworkCore.Test.csproj --no-build" --format cobertura --output "./coverage/dataprotection-ef.cobertura.xml"
+    - |
+      IDEF_DLL=$(find artifacts/bin -name "Microsoft.AspNetCore.Identity.EntityFrameworkCore.Test.dll" | head -1)
+      coverlet "$IDEF_DLL" --target "dotnet" --targetargs "test src/Identity/EntityFrameworkCore/test/EF.Test/Microsoft.AspNetCore.Identity.EntityFrameworkCore.Test.csproj --no-build" --format cobertura --output "./coverage/identity-ef.cobertura.xml"
+    - |
+      IDIN_DLL=$(find artifacts/bin -name "Microsoft.AspNetCore.Identity.EntityFrameworkCore.InMemory.Test.dll" | head -1)
+      coverlet "$IDIN_DLL" --target "dotnet" --targetargs "test src/Identity/EntityFrameworkCore/test/EF.InMemory.Test/Microsoft.AspNetCore.Identity.EntityFrameworkCore.InMemory.Test.csproj --no-build" --format cobertura --output "./coverage/identity-inmemory.cobertura.xml"
+    - reportgenerator "-reports:coverage/*.cobertura.xml" "-targetdir:coverage/report" "-reporttypes:Html;Cobertura"
+  artifacts:
+    reports:
+      coverage_report:
+        coverage_format: cobertura
+        path: coverage/report/Cobertura.xml
+    paths:
+      - coverage/report/
+  coverage: '/TOTAL_LINE.*?(\d+(?:\.\d+)?)%/'
